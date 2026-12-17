@@ -41,6 +41,10 @@
 #include "avstring.h"
 #include "reverse.h"
 
+#ifdef USE_YK
+#include <yk.h>
+#endif
+
 #define MAX_DEPTH 100
 
 typedef struct Parser {
@@ -193,57 +197,107 @@ static double etime(double v)
     return av_gettime() * 0.000001;
 }
 
-static double eval_expr(Parser *p, AVExpr *e)
+#ifdef USE_YK
+static double eval_expr(Parser *p, AVExpr *e);
+
+// A function with a loop is never inlined into a trace, so the looping cases
+// must not be in eval_expr().
+static double eval_loops(Parser *p, AVExpr *e)
 {
     switch (e->type) {
-        case e_value:  return e->value;
-        case e_const:  return e->value * p->const_values[e->const_index];
-        case e_func0:  return e->value * e->func0(eval_expr(p, e->param[0]));
-        case e_func1:  return e->value * e->func1(p->opaque, eval_expr(p, e->param[0]));
-        case e_func2:  return e->value * e->func2(p->opaque, eval_expr(p, e->param[0]), eval_expr(p, e->param[1]));
-        case e_squish: return e->value/(1+exp(4*eval_expr(p, e->param[0])));
-        case e_gauss: { double d = eval_expr(p, e->param[0]); return e->value * exp(-d*d/2)/sqrt(2*M_PI); }
-        case e_ld:     return e->value * p->var[av_clip(eval_expr(p, e->param[0]), 0, VARS-1)];
-        case e_isnan:  return e->value * !!isnan(eval_expr(p, e->param[0]));
-        case e_isinf:  return e->value * !!isinf(eval_expr(p, e->param[0]));
-        case e_floor:  return e->value * floor(eval_expr(p, e->param[0]));
-        case e_ceil :  return e->value * ceil (eval_expr(p, e->param[0]));
-        case e_trunc:  return e->value * trunc(eval_expr(p, e->param[0]));
-        case e_round:  return e->value * round(eval_expr(p, e->param[0]));
-        case e_sgn:    return e->value * FFDIFFSIGN(eval_expr(p, e->param[0]), 0);
-        case e_sqrt:   return e->value * sqrt (eval_expr(p, e->param[0]));
-        case e_not:    return e->value * (eval_expr(p, e->param[0]) == 0);
-        case e_if:     return e->value * (eval_expr(p, e->param[0]) ? eval_expr(p, e->param[1]) :
-                                          e->param[2] ? eval_expr(p, e->param[2]) : 0);
-        case e_ifnot:  return e->value * (!eval_expr(p, e->param[0]) ? eval_expr(p, e->param[1]) :
-                                          e->param[2] ? eval_expr(p, e->param[2]) : 0);
+#include "eval_loops.h"
+    }
+    return NAN;
+}
+#endif
+
+#ifdef USE_YK
+// These are LLVM intrinsics even with -fmath-errno, and j2 cannot compile a trace
+// containing one. A call it can.
+#define OUT_OF_LINE(f) \
+    __attribute__((noinline, yk_outline)) static double yk_##f(double x) { return f(x); }
+OUT_OF_LINE(ceil)
+OUT_OF_LINE(trunc)
+OUT_OF_LINE(round)
+#define ceil  yk_ceil
+#define trunc yk_trunc
+#define round yk_round
+#endif
+
+/* E(x) reads a field of the current node. Nodes never change after parsing, so
+ * with a constant node address yk can turn the read into a constant. */
+#ifdef USE_YK_PROMOTE
+#define E(x) yk_idempotent_load(&e->x)
+#else
+#define E(x) (e->x)
+#endif
+
+// A truth value as a double, without the unsigned conversion j2 can panic on.
+#ifdef USE_YK
+#define TRUTH(c) ((c) ? 1.0 : 0.0)
+#else
+#define TRUTH(c) (c)
+#endif
+
+#ifdef USE_YK_DEEP
+/* j2 inlines at most 5 activations of one function (RECURSE_THRESHOLD). A cycle
+ * of 8 copies of the evaluator raises that to 40 levels. */
+static av_always_inline double eval_body(Parser *p, AVExpr *e,
+                                         double (*eval_next)(Parser *, AVExpr *))
+#define eval_expr eval_next
+#else
+static double eval_expr(Parser *p, AVExpr *e)
+#endif
+{
+    switch (E(type)) {
+        case e_value:  return E(value);
+        case e_const:  return E(value) * p->const_values[E(const_index)];
+        case e_func0:  return E(value) * e->func0(eval_expr(p, E(param[0])));
+        case e_func1:  return E(value) * E(func1)(p->opaque, eval_expr(p, E(param[0])));
+        case e_func2:  return E(value) * E(func2)(p->opaque, eval_expr(p, E(param[0])), eval_expr(p, E(param[1])));
+        case e_squish: return E(value)/(1+exp(4*eval_expr(p, E(param[0]))));
+        case e_gauss: { double d = eval_expr(p, E(param[0])); return E(value) * exp(-d*d/2)/sqrt(2*M_PI); }
+        case e_ld:     return E(value) * p->var[av_clip(eval_expr(p, E(param[0])), 0, VARS-1)];
+        case e_isnan:  return E(value) * TRUTH(!!isnan(eval_expr(p, E(param[0]))));
+        case e_isinf:  return E(value) * TRUTH(!!isinf(eval_expr(p, E(param[0]))));
+        case e_floor:  return E(value) * floor(eval_expr(p, E(param[0])));
+        case e_ceil :  return E(value) * ceil (eval_expr(p, E(param[0])));
+        case e_trunc:  return E(value) * trunc(eval_expr(p, E(param[0])));
+        case e_round:  return E(value) * round(eval_expr(p, E(param[0])));
+        case e_sgn:    return E(value) * FFDIFFSIGN(eval_expr(p, E(param[0])), 0);
+        case e_sqrt:   return E(value) * sqrt (eval_expr(p, E(param[0])));
+        case e_not:    return E(value) * TRUTH(eval_expr(p, E(param[0])) == 0);
+        case e_if:     return E(value) * (eval_expr(p, E(param[0])) ? eval_expr(p, E(param[1])) :
+                                          E(param[2]) ? eval_expr(p, E(param[2])) : 0);
+        case e_ifnot:  return E(value) * (!eval_expr(p, E(param[0])) ? eval_expr(p, E(param[1])) :
+                                          E(param[2]) ? eval_expr(p, E(param[2])) : 0);
         case e_clip: {
-            double x = eval_expr(p, e->param[0]);
-            double min = eval_expr(p, e->param[1]), max = eval_expr(p, e->param[2]);
+            double x = eval_expr(p, E(param[0]));
+            double min = eval_expr(p, E(param[1])), max = eval_expr(p, E(param[2]));
             if (isnan(min) || isnan(max) || isnan(x) || min > max)
                 return NAN;
-            return e->value * av_clipd(x, min, max);
+            return E(value) * av_clipd(x, min, max);
         }
         case e_between: {
-            double d = eval_expr(p, e->param[0]);
-            return e->value * (d >= eval_expr(p, e->param[1]) &&
-                               d <= eval_expr(p, e->param[2]));
+            double d = eval_expr(p, E(param[0]));
+            return E(value) * TRUTH(d >= eval_expr(p, E(param[1])) &&
+                                    d <= eval_expr(p, E(param[2])));
         }
         case e_lerp: {
-            double v0 = eval_expr(p, e->param[0]);
-            double v1 = eval_expr(p, e->param[1]);
-            double f  = eval_expr(p, e->param[2]);
-            return e->value * (v0 + (v1 - v0) * f);
+            double v0 = eval_expr(p, E(param[0]));
+            double v1 = eval_expr(p, E(param[1]));
+            double f  = eval_expr(p, E(param[2]));
+            return E(value) * (v0 + (v1 - v0) * f);
         }
         case e_print: {
-            double x = eval_expr(p, e->param[0]);
-            int level = e->param[1] ? av_clip(eval_expr(p, e->param[1]), INT_MIN, INT_MAX) : AV_LOG_INFO;
+            double x = eval_expr(p, E(param[0]));
+            int level = E(param[1]) ? av_clip(eval_expr(p, E(param[1])), INT_MIN, INT_MAX) : AV_LOG_INFO;
             av_log(p, level, "%f\n", x);
-            return e->value * x;
+            return E(value) * x;
         }
 
 #define COMPUTE_NEXT_RANDOM()                                        \
-            int idx = av_clip(eval_expr(p, e->param[0]), 0, VARS-1); \
+            int idx = av_clip(eval_expr(p, E(param[0])), 0, VARS-1); \
             FFSFC64 *s = p->prng_state + idx;                        \
             uint64_t r;                                              \
                                                                      \
@@ -256,112 +310,72 @@ static double eval_expr(Parser *p, AVExpr *e)
 
         case e_random: {
             COMPUTE_NEXT_RANDOM();
-            return e->value * r * (1.0/UINT64_MAX);
+            return E(value) * r * (1.0/UINT64_MAX);
         }
         case e_randomi: {
-            double min = eval_expr(p, e->param[1]);
-            double max = eval_expr(p, e->param[2]);
+            double min = eval_expr(p, E(param[1]));
+            double max = eval_expr(p, E(param[2]));
             COMPUTE_NEXT_RANDOM();
-            return e->value * (min + (max - min) * r / UINT64_MAX);
+            return E(value) * (min + (max - min) * r / UINT64_MAX);
         }
-        case e_while: {
-            double d = NAN;
-            while (eval_expr(p, e->param[0]))
-                d=eval_expr(p, e->param[1]);
-            return e->value * d;
-        }
-        case e_taylor: {
-            double t = 1, d = 0, v;
-            double x = eval_expr(p, e->param[1]);
-            int id = e->param[2] ? av_clip(eval_expr(p, e->param[2]), 0, VARS-1) : 0;
-            int i;
-            double var0 = p->var[id];
-            for(i=0; i<1000; i++) {
-                double ld = d;
-                p->var[id] = i;
-                v = eval_expr(p, e->param[0]);
-                d += t*v;
-                if(ld==d && v)
-                    break;
-                t *= x / (i+1);
-            }
-            p->var[id] = var0;
-            return e->value * d;
-        }
-        case e_root: {
-            int i, j;
-            double low = -1, high = -1, v, low_v = -DBL_MAX, high_v = DBL_MAX;
-            double var0 = p->var[0];
-            double x_max = eval_expr(p, e->param[1]);
-            for(i=-1; i<1024; i++) {
-                if(i<255) {
-                    p->var[0] = ff_reverse[i&255]*x_max/255;
-                } else {
-                    p->var[0] = x_max*pow(0.9, i-255);
-                    if (i&1) p->var[0] *= -1;
-                    if (i&2) p->var[0] += low;
-                    else     p->var[0] += high;
-                }
-                v = eval_expr(p, e->param[0]);
-                if (v<=0 && v>low_v) {
-                    low    = p->var[0];
-                    low_v  = v;
-                }
-                if (v>=0 && v<high_v) {
-                    high   = p->var[0];
-                    high_v = v;
-                }
-                if (low>=0 && high>=0){
-                    for (j=0; j<1000; j++) {
-                        p->var[0] = (low+high)*0.5;
-                        if (low == p->var[0] || high == p->var[0])
-                            break;
-                        v = eval_expr(p, e->param[0]);
-                        if (v<=0) low = p->var[0];
-                        if (v>=0) high= p->var[0];
-                        if (isnan(v)) {
-                            low = high = v;
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-            p->var[0] = var0;
-            return e->value * (-low_v<high_v ? low : high);
-        }
+#ifdef USE_YK
+        case e_while:
+        case e_taylor:
+        case e_root:   return eval_loops(p, e);
+#else
+#include "eval_loops.h"
+#endif
         default: {
-            double d = eval_expr(p, e->param[0]);
-            double d2 = eval_expr(p, e->param[1]);
-            switch (e->type) {
-                case e_mod: return e->value * (d - floor(d2 ? d / d2 : d * INFINITY) * d2);
-                case e_gcd: return e->value * av_gcd(d,d2);
-                case e_max: return e->value * (d >  d2 ?   d : d2);
-                case e_min: return e->value * (d <  d2 ?   d : d2);
-                case e_eq:  return e->value * (d == d2 ? 1.0 : 0.0);
-                case e_gt:  return e->value * (d >  d2 ? 1.0 : 0.0);
-                case e_gte: return e->value * (d >= d2 ? 1.0 : 0.0);
-                case e_lt:  return e->value * (d <  d2 ? 1.0 : 0.0);
-                case e_lte: return e->value * (d <= d2 ? 1.0 : 0.0);
-                case e_pow: return e->value * pow(d, d2);
-                case e_mul: return e->value * (d * d2);
-                case e_div: return e->value * (d2 ? (d / d2) : d * INFINITY);
-                case e_add: return e->value * (d + d2);
-                case e_last:return e->value * d2;
+            double d = eval_expr(p, E(param[0]));
+            double d2 = eval_expr(p, E(param[1]));
+            switch (E(type)) {
+                case e_mod: return E(value) * (d - floor(d2 ? d / d2 : d * INFINITY) * d2);
+                case e_gcd: return E(value) * av_gcd(d,d2);
+                case e_max: return E(value) * (d >  d2 ?   d : d2);
+                case e_min: return E(value) * (d <  d2 ?   d : d2);
+                case e_eq:  return E(value) * (d == d2 ? 1.0 : 0.0);
+                case e_gt:  return E(value) * (d >  d2 ? 1.0 : 0.0);
+                case e_gte: return E(value) * (d >= d2 ? 1.0 : 0.0);
+                case e_lt:  return E(value) * (d <  d2 ? 1.0 : 0.0);
+                case e_lte: return E(value) * (d <= d2 ? 1.0 : 0.0);
+                case e_pow: return E(value) * pow(d, d2);
+                case e_mul: return E(value) * (d * d2);
+                case e_div: return E(value) * (d2 ? (d / d2) : d * INFINITY);
+                case e_add: return E(value) * (d + d2);
+                case e_last:return E(value) * d2;
                 case e_st :  {
                     int index = av_clip(d, 0, VARS-1);
                     p->prng_state[index].counter = 0;
-                    return e->value * (p->var[index]= d2);
+                    return E(value) * (p->var[index]= d2);
                 }
-                case e_hypot:return e->value * hypot(d, d2);
-                case e_atan2:return e->value * atan2(d, d2);
-                case e_bitand: return isnan(d) || isnan(d2) ? NAN : e->value * ((long int)d & (long int)d2);
-                case e_bitor:  return isnan(d) || isnan(d2) ? NAN : e->value * ((long int)d | (long int)d2);
+                case e_hypot:return E(value) * hypot(d, d2);
+                case e_atan2:return E(value) * atan2(d, d2);
+                case e_bitand: return isnan(d) || isnan(d2) ? NAN : E(value) * ((long int)d & (long int)d2);
+                case e_bitor:  return isnan(d) || isnan(d2) ? NAN : E(value) * ((long int)d | (long int)d2);
             }
         }
     }
     return NAN;
 }
+#undef E
+#undef TRUTH
+#undef ceil
+#undef trunc
+#undef round
+#ifdef USE_YK_DEEP
+#undef eval_expr
+#define EVAL_COPY(n, next) \
+    static double next(Parser *p, AVExpr *e); \
+    static double n(Parser *p, AVExpr *e) { return eval_body(p, e, next); }
+EVAL_COPY(eval_expr,  eval_expr1)
+EVAL_COPY(eval_expr1, eval_expr2)
+EVAL_COPY(eval_expr2, eval_expr3)
+EVAL_COPY(eval_expr3, eval_expr4)
+EVAL_COPY(eval_expr4, eval_expr5)
+EVAL_COPY(eval_expr5, eval_expr6)
+EVAL_COPY(eval_expr6, eval_expr7)
+EVAL_COPY(eval_expr7, eval_expr)
+#endif
 
 static int parse_expr(AVExpr **e, Parser *p);
 
@@ -825,6 +839,18 @@ double av_expr_eval(AVExpr *e, const double *const_values, void *opaque)
 {
     av_assert1(e->root);
     AVExprRoot *r = (AVExprRoot *)e;
+#ifdef USE_YK_PROMOTE
+    // No initialiser: zeroing the fields eval_expr() never reads is a memset in
+    // every trace, which hides from yk that the loads of p.opaque are constant.
+    Parser p;
+    p.class        = &eval_class;
+    p.log_offset   = 0;
+    p.log_ctx      = NULL;
+    p.const_values = const_values;
+    p.opaque       = opaque;
+    p.var          = r->var;
+    p.prng_state   = r->prng_state;
+#else
     Parser p = {
         .class        = &eval_class,
         .const_values = const_values,
@@ -832,6 +858,7 @@ double av_expr_eval(AVExpr *e, const double *const_values, void *opaque)
         .var          = r->var,
         .prng_state   = r->prng_state,
     };
+#endif
 
     return eval_expr(&p, e);
 }
