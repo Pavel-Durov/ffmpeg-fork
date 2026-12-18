@@ -37,6 +37,29 @@
 #include "formats.h"
 #include "video.h"
 
+#ifdef USE_YK
+#include <yk.h>
+// One per process. Shared by every geq instance, so never dropped before exit.
+static YkMT *yk_mt;
+static void __attribute__((destructor)) yk_fini(void) { if (yk_mt) yk_mt_shutdown(yk_mt); }
+#endif
+// Reads a field of GEQContext that is fixed once frames flow.
+#ifdef USE_YK_PROMOTE
+#define G(x) yk_idempotent_load(&geq->x)
+#else
+#define G(x) (geq->x)
+#endif
+/* PIX(v) is the pixel v as a double. The conversion itself is a problem for j2:
+ * it panics when the result of an unsigned one gets a register above XMM7, and
+ * the signed one is slow (cvtsi2sd without clearing the destination first). So
+ * look it up. */
+#ifdef USE_YK
+static double yk_pix[256];
+#define PIX(v) yk_pix[v]
+#else
+#define PIX(v) (v)
+#endif
+
 #define MAX_NB_THREADS 32
 #define NB_PLANES 4
 
@@ -66,6 +89,9 @@ typedef struct GEQContext {
 
     double *pixel_sums[NB_PLANES];
     int needs_sum[NB_PLANES];
+#ifdef USE_YK
+    YkLocation ykloc[NB_PLANES][MAX_NB_THREADS]; ///< one per expression
+#endif
 } GEQContext;
 
 enum { Y = 0, U, V, A, G, B, R };
@@ -106,13 +132,13 @@ static inline double getpix(void *priv, double x, double y, int plane)
     AVFrame *picref = geq->picref;
     const uint8_t *src = picref->data[plane];
     int linesize = picref->linesize[plane];
-    const int w = (plane == 1 || plane == 2) ? AV_CEIL_RSHIFT(picref->width,  geq->hsub) : picref->width;
-    const int h = (plane == 1 || plane == 2) ? AV_CEIL_RSHIFT(picref->height, geq->vsub) : picref->height;
+    const int w = (plane == 1 || plane == 2) ? AV_CEIL_RSHIFT(picref->width,  G(hsub)) : picref->width;
+    const int h = (plane == 1 || plane == 2) ? AV_CEIL_RSHIFT(picref->height, G(vsub)) : picref->height;
 
     if (!src)
         return 0;
 
-    if (geq->interpolation == INTERP_BILINEAR) {
+    if (G(interpolation) == INTERP_BILINEAR) {
         int xn, yn;
 
         xi = x = av_clipd(x, 0, w - 1);
@@ -123,38 +149,38 @@ static inline double getpix(void *priv, double x, double y, int plane)
         x -= xi;
         y -= yi;
 
-        if (geq->bps > 8 && geq->bps <= 16) {
+        if (G(bps) > 8 && G(bps) <= 16) {
             const uint16_t *src16 = (const uint16_t*)src;
             linesize /= 2;
 
             return (1-y)*((1-x)*src16[xi + yi * linesize] + x*src16[xn + yi * linesize])
                   +   y *((1-x)*src16[xi + yn * linesize] + x*src16[xn + yn * linesize]);
-        } else if (geq->bps == 32) {
+        } else if (G(bps) == 32) {
             const float *src32 = (const float*)src;
             linesize /= 4;
 
             return (1-y)*((1-x)*src32[xi + yi * linesize] + x*src32[xn + yi * linesize])
                   +   y *((1-x)*src32[xi + yn * linesize] + x*src32[xn + yn * linesize]);
-        } else if (geq->bps == 8) {
-            return (1-y)*((1-x)*src[xi + yi * linesize] + x*src[xn + yi * linesize])
-                  +   y *((1-x)*src[xi + yn * linesize] + x*src[xn + yn * linesize]);
+        } else if (G(bps) == 8) {
+            return (1-y)*((1-x)*PIX(src[xi + yi * linesize]) + x*PIX(src[xn + yi * linesize]))
+                  +   y *((1-x)*PIX(src[xi + yn * linesize]) + x*PIX(src[xn + yn * linesize]));
         }
     } else {
         xi = av_clipd(x, 0, w - 1);
         yi = av_clipd(y, 0, h - 1);
 
-        if (geq->bps > 8 && geq->bps <= 16) {
+        if (G(bps) > 8 && G(bps) <= 16) {
             const uint16_t *src16 = (const uint16_t*)src;
             linesize /= 2;
 
             return src16[xi + yi * linesize];
-        } else if (geq->bps == 32) {
+        } else if (G(bps) == 32) {
             const float *src32 = (const float*)src;
             linesize /= 4;
 
             return src32[xi + yi * linesize];
-        } else if (geq->bps == 8) {
-            return src[xi + yi * linesize];
+        } else if (G(bps) == 8) {
+            return PIX(src[xi + yi * linesize]);
         }
     }
 
@@ -241,6 +267,11 @@ static inline double getpix_integrate(void *priv, double x, double y, int plane)
     return getpix_integrate_internal(geq, lrint(av_clipd(x, -w, 2*w)), lrint(av_clipd(y, -h, 2*h)), plane, w, h);
 }
 
+#ifdef USE_YK
+// Only reached through AVExpr.func2, so ykllvm would otherwise outline them.
+#pragma clang attribute push(__attribute__((yk_indirect_inline)), apply_to = function)
+#endif
+
 //TODO: cubic interpolate
 //TODO: keep the last few frames
 static double lum(void *priv, double x, double y) { return getpix(priv, x, y, 0); }
@@ -252,6 +283,9 @@ static double   lumsum(void *priv, double x, double y) { return getpix_integrate
 static double    cbsum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 1); }
 static double    crsub(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 2); }
 static double alphasum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 3); }
+#ifdef USE_YK
+#pragma clang attribute pop
+#endif
 
 static av_cold int geq_init(AVFilterContext *ctx)
 {
@@ -326,6 +360,14 @@ static av_cold int geq_init(AVFilterContext *ctx)
                                 NULL, NULL, func2_names, func2, 0, ctx);
             if (ret < 0)
                 goto end;
+#ifdef USE_YK
+            if (!yk_mt) {
+                yk_mt = yk_mt_new(NULL);
+                for (int v = 0; v < 256; v++)
+                    yk_pix[v] = v;
+            }
+            geq->ykloc[plane][i] = yk_location_new();
+#endif
         }
 
         av_expr_count_func(geq->e[plane][0], counter, FF_ARRAY_ELEMS(counter), 2);
@@ -419,12 +461,31 @@ static int slice_geq_filter(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
 
     if (geq->bps == 8) {
         uint8_t *ptr = geq->dst + linesize * slice_start;
+#ifdef USE_YK
+        AVExpr *e = geq->e[plane][jobnr];
+#endif
         for (y = slice_start; y < slice_end; y++) {
             values[VAR_Y] = y;
 
+#ifdef USE_YK
+            // x as a double (see PIX()), in memory: j2 panics if a side trace
+            // rejoins a loop with a constant double.
+            values[VAR_X] = -1;
+#endif
             for (x = 0; x < width; x++) {
+#ifdef USE_YK
+                yk_mt_control_point(yk_mt, &geq->ykloc[plane][jobnr]);
+#ifdef USE_YK_PROMOTE
+                e   = yk_promote(e);
+                geq = yk_promote(geq);
+#endif
+                values[VAR_X] += 1;
+                // yk cannot trace double to unsigned; on x86 it goes through int anyway.
+                ptr[x] = (int)av_expr_eval(e, values, geq);
+#else
                 values[VAR_X] = x;
                 ptr[x] = av_expr_eval(geq->e[plane][jobnr], values, geq);
+#endif
             }
             ptr += linesize;
         }
@@ -511,8 +572,13 @@ static av_cold void geq_uninit(AVFilterContext *ctx)
     GEQContext *geq = ctx->priv;
 
     for (i = 0; i < NB_PLANES; i++)
-        for (int j = 0; j < MAX_NB_THREADS; j++)
+        for (int j = 0; j < MAX_NB_THREADS; j++) {
+#ifdef USE_YK
+            if (geq->e[i][j]) // every parsed expression has a location
+                yk_location_drop(geq->ykloc[i][j]);
+#endif
             av_expr_free(geq->e[i][j]);
+        }
     for (i = 0; i < NB_PLANES; i++)
         av_freep(&geq->pixel_sums[i]);
 }
