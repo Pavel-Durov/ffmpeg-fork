@@ -197,19 +197,82 @@ static double etime(double v)
     return av_gettime() * 0.000001;
 }
 
-#ifdef USE_YK
 static double eval_expr(Parser *p, AVExpr *e);
 
-// A function with a loop is never inlined into a trace, so the looping cases
-// must not be in eval_expr().
+// yk never inlines a function with a loop into a trace, so keep the looping
+// cases out of eval_expr().
 static double eval_loops(Parser *p, AVExpr *e)
 {
     switch (e->type) {
-#include "eval_loops.h"
+        case e_while: {
+            double d = NAN;
+            while (eval_expr(p, e->param[0]))
+                d=eval_expr(p, e->param[1]);
+            return e->value * d;
+        }
+        case e_taylor: {
+            double t = 1, d = 0, v;
+            double x = eval_expr(p, e->param[1]);
+            int id = e->param[2] ? av_clip(eval_expr(p, e->param[2]), 0, VARS-1) : 0;
+            int i;
+            double var0 = p->var[id];
+            for(i=0; i<1000; i++) {
+                double ld = d;
+                p->var[id] = i;
+                v = eval_expr(p, e->param[0]);
+                d += t*v;
+                if(ld==d && v)
+                    break;
+                t *= x / (i+1);
+            }
+            p->var[id] = var0;
+            return e->value * d;
+        }
+        case e_root: {
+            int i, j;
+            double low = -1, high = -1, v, low_v = -DBL_MAX, high_v = DBL_MAX;
+            double var0 = p->var[0];
+            double x_max = eval_expr(p, e->param[1]);
+            for(i=-1; i<1024; i++) {
+                if(i<255) {
+                    p->var[0] = ff_reverse[i&255]*x_max/255;
+                } else {
+                    p->var[0] = x_max*pow(0.9, i-255);
+                    if (i&1) p->var[0] *= -1;
+                    if (i&2) p->var[0] += low;
+                    else     p->var[0] += high;
+                }
+                v = eval_expr(p, e->param[0]);
+                if (v<=0 && v>low_v) {
+                    low    = p->var[0];
+                    low_v  = v;
+                }
+                if (v>=0 && v<high_v) {
+                    high   = p->var[0];
+                    high_v = v;
+                }
+                if (low>=0 && high>=0){
+                    for (j=0; j<1000; j++) {
+                        p->var[0] = (low+high)*0.5;
+                        if (low == p->var[0] || high == p->var[0])
+                            break;
+                        v = eval_expr(p, e->param[0]);
+                        if (v<=0) low = p->var[0];
+                        if (v>=0) high= p->var[0];
+                        if (isnan(v)) {
+                            low = high = v;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            p->var[0] = var0;
+            return e->value * (-low_v<high_v ? low : high);
+        }
     }
     return NAN;
 }
-#endif
 
 #ifdef USE_YK
 // These are LLVM intrinsics even with -fmath-errno, and j2 cannot compile a trace
@@ -233,11 +296,7 @@ OUT_OF_LINE(round)
 #endif
 
 // A truth value as a double, without the unsigned conversion j2 can panic on.
-#ifdef USE_YK
 #define TRUTH(c) ((c) ? 1.0 : 0.0)
-#else
-#define TRUTH(c) (c)
-#endif
 
 #ifdef USE_YK_DEEP
 /* j2 inlines at most 5 activations of one function (RECURSE_THRESHOLD). A cycle
@@ -318,13 +377,9 @@ static double eval_expr(Parser *p, AVExpr *e)
             COMPUTE_NEXT_RANDOM();
             return E(value) * (min + (max - min) * r / UINT64_MAX);
         }
-#ifdef USE_YK
         case e_while:
         case e_taylor:
         case e_root:   return eval_loops(p, e);
-#else
-#include "eval_loops.h"
-#endif
         default: {
             double d = eval_expr(p, E(param[0]));
             double d2 = eval_expr(p, E(param[1]));
@@ -357,11 +412,6 @@ static double eval_expr(Parser *p, AVExpr *e)
     }
     return NAN;
 }
-#undef E
-#undef TRUTH
-#undef ceil
-#undef trunc
-#undef round
 #ifdef USE_YK_DEEP
 #undef eval_expr
 #define EVAL_COPY(n, next) \

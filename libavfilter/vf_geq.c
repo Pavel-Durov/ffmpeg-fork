@@ -42,10 +42,6 @@
 // One per process. Shared by every geq instance, so never dropped before exit.
 static YkMT *yk_mt;
 static void __attribute__((destructor)) yk_fini(void) { if (yk_mt) yk_mt_shutdown(yk_mt); }
-// Only reached through AVExpr.func2, so ykllvm would otherwise outline them.
-#define YK_FN __attribute__((yk_indirect_inline))
-#else
-#define YK_FN
 #endif
 // Reads a field of GEQContext that is fixed once frames flow.
 #ifdef USE_YK_PROMOTE
@@ -271,17 +267,25 @@ static inline double getpix_integrate(void *priv, double x, double y, int plane)
     return getpix_integrate_internal(geq, lrint(av_clipd(x, -w, 2*w)), lrint(av_clipd(y, -h, 2*h)), plane, w, h);
 }
 
+#ifdef USE_YK
+// Only reached through AVExpr.func2, so ykllvm would otherwise outline them.
+#pragma clang attribute push(__attribute__((yk_indirect_inline)), apply_to = function)
+#endif
+
 //TODO: cubic interpolate
 //TODO: keep the last few frames
-YK_FN static double lum(void *priv, double x, double y) { return getpix(priv, x, y, 0); }
-YK_FN static double  cb(void *priv, double x, double y) { return getpix(priv, x, y, 1); }
-YK_FN static double  cr(void *priv, double x, double y) { return getpix(priv, x, y, 2); }
-YK_FN static double alpha(void *priv, double x, double y) { return getpix(priv, x, y, 3); }
+static double lum(void *priv, double x, double y) { return getpix(priv, x, y, 0); }
+static double  cb(void *priv, double x, double y) { return getpix(priv, x, y, 1); }
+static double  cr(void *priv, double x, double y) { return getpix(priv, x, y, 2); }
+static double alpha(void *priv, double x, double y) { return getpix(priv, x, y, 3); }
 
-YK_FN static double   lumsum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 0); }
-YK_FN static double    cbsum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 1); }
-YK_FN static double    crsub(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 2); }
-YK_FN static double alphasum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 3); }
+static double   lumsum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 0); }
+static double    cbsum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 1); }
+static double    crsub(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 2); }
+static double alphasum(void *priv, double x, double y) { return getpix_integrate(priv, x, y, 3); }
+#ifdef USE_YK
+#pragma clang attribute pop
+#endif
 
 static av_cold int geq_init(AVFilterContext *ctx)
 {
@@ -459,28 +463,24 @@ static int slice_geq_filter(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
         uint8_t *ptr = geq->dst + linesize * slice_start;
 #ifdef USE_YK
         AVExpr *e = geq->e[plane][jobnr];
-        YkLocation *ykloc = &geq->ykloc[plane][jobnr];
 #endif
         for (y = slice_start; y < slice_end; y++) {
             values[VAR_Y] = y;
 
 #ifdef USE_YK
-            // Count x as a double, for the reason given at PIX(). In memory, because
-            // j2 panics if a side trace rejoins a loop with a constant double.
+            // x as a double (see PIX()), in memory: j2 panics if a side trace
+            // rejoins a loop with a constant double.
             values[VAR_X] = -1;
 #endif
             for (x = 0; x < width; x++) {
 #ifdef USE_YK
-                yk_mt_control_point(yk_mt, ykloc);
-#endif
+                yk_mt_control_point(yk_mt, &geq->ykloc[plane][jobnr]);
 #ifdef USE_YK_PROMOTE
                 e   = yk_promote(e);
                 geq = yk_promote(geq);
 #endif
-#ifdef USE_YK
                 values[VAR_X] += 1;
-                // yk cannot trace double to unsigned. On x86, double to uint8_t goes
-                // through int anyway.
+                // yk cannot trace double to unsigned; on x86 it goes through int anyway.
                 ptr[x] = (int)av_expr_eval(e, values, geq);
 #else
                 values[VAR_X] = x;
@@ -572,16 +572,13 @@ static av_cold void geq_uninit(AVFilterContext *ctx)
     GEQContext *geq = ctx->priv;
 
     for (i = 0; i < NB_PLANES; i++)
-        for (int j = 0; j < MAX_NB_THREADS; j++)
+        for (int j = 0; j < MAX_NB_THREADS; j++) {
 #ifdef USE_YK
-            if (geq->e[i][j]) {
-                av_expr_free(geq->e[i][j]);
-                if (!yk_location_is_null(geq->ykloc[i][j]))
-                    yk_location_drop(geq->ykloc[i][j]);
-            }
-#else
-            av_expr_free(geq->e[i][j]);
+            if (geq->e[i][j]) // every parsed expression has a location
+                yk_location_drop(geq->ykloc[i][j]);
 #endif
+            av_expr_free(geq->e[i][j]);
+        }
     for (i = 0; i < NB_PLANES; i++)
         av_freep(&geq->pixel_sums[i]);
 }
